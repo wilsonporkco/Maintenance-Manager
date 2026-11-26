@@ -284,7 +284,10 @@ async function sendKillEmail(records, upload) {
   if (!fs.existsSync(DOWNLOAD_DIR)) fs.mkdirSync(DOWNLOAD_DIR, { recursive: true });
 
   log('Launching browser...');
-  const browser = await chromium.launch({ headless: true });
+  const browser = await chromium.launch({
+    headless: true,
+    args: ['--disable-http2'],  // NTLM auth is unreliable over HTTP/2 — force HTTP/1.1
+  });
   const context = await browser.newContext({
     acceptDownloads: true,
     ignoreHTTPSErrors: true,   // swickers.com.au SSL cert expired — bypass until they renew
@@ -298,7 +301,7 @@ async function sendKillEmail(records, upload) {
   try {
     // 4. Go to dashboard — Chromium handles the NTLM challenge automatically
     log('Navigating to dashboard...');
-    const response = await page.goto(SWICKERS_DASHBOARD, { waitUntil: 'networkidle', timeout: 30000 });
+    const response = await page.goto(SWICKERS_DASHBOARD, { waitUntil: 'load', timeout: 60000 });
     log(`Page status: ${response?.status()}, URL: ${page.url()}`);
 
     const title = await page.title();
