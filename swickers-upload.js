@@ -342,19 +342,26 @@ async function sendKillEmail(records, upload) {
     }
 
     // 6. Click and download
-    // ASP.NET WebForms POSTback may not fire a Playwright 'download' event — capture via response body instead
+    // ASP.NET WebForms POSTback — eagerly buffer the response body as soon as it arrives
     log('Downloading file...');
-    let fileResponse = null;
-    const responseHandler = async (resp) => {
-      if (resp.status() !== 200) return;
-      const cd = (resp.headers()['content-disposition'] || '');
-      if (cd.includes('attachment') || cd.includes('filename')) {
-        fileResponse = resp;
+    let fileBuffer = null;
+    let fileFilename = null;
+    page.on('response', async (resp) => {
+      try {
+        if (resp.status() !== 200) return;
+        const cd = (resp.headers()['content-disposition'] || '');
+        if (cd.includes('attachment') || cd.includes('filename')) {
+          fileBuffer = await resp.body();   // read immediately before resource is released
+          const m = cd.match(/filename[^;=\n]*=((['"]).*?\2|[^;\n]*)/);
+          fileFilename = m ? m[1].replace(/['"]/g, '').trim() : `killdata-${today}.csv`;
+          log(`Response body captured: ${fileFilename} (${fileBuffer.length} bytes)`);
+        }
+      } catch (e) {
+        log('Response capture error (non-fatal): ' + e.message);
       }
-    };
-    page.on('response', responseHandler);
+    });
 
-    // Try download event first (works when Content-Disposition triggers it properly)
+    // Try download event first; if it doesn't fire within 15s, fall back to buffered response
     let download = null;
     try {
       [download] = await Promise.all([
@@ -362,9 +369,8 @@ async function sendKillEmail(records, upload) {
         downloadBtn.click({ noWaitAfter: true }),
       ]);
     } catch (_) {
-      // download event didn't fire — wait for the response handler to catch it
-      log('Download event not fired — waiting for response body...');
-      await page.waitForTimeout(8000);
+      log('Download event not fired — using buffered response...');
+      await page.waitForTimeout(5000);  // give response handler time to complete
     }
 
     let filename, savePath;
@@ -372,34 +378,14 @@ async function sendKillEmail(records, upload) {
       filename = download.suggestedFilename();
       savePath = path.join(DOWNLOAD_DIR, filename);
       await download.saveAs(savePath);
-    } else if (fileResponse) {
-      const cd = fileResponse.headers()['content-disposition'] || '';
-      const m  = cd.match(/filename[^;=\n]*=((['"]).*?\2|[^;\n]*)/);
-      filename = m ? m[1].replace(/['"]/g, '').trim() : `killdata-${today}.csv`;
+    } else if (fileBuffer) {
+      filename = fileFilename || `killdata-${today}.csv`;
       savePath = path.join(DOWNLOAD_DIR, filename);
-      const buf = await fileResponse.body();
-      fs.writeFileSync(savePath, buf);
+      fs.writeFileSync(savePath, fileBuffer);
     } else {
-      // Last resort: try submitting the postback form directly via __doPostBack
-      log('No response captured — attempting __doPostBack fallback...');
-      const ctlName = await downloadBtn.getAttribute('name');
-      const escapedName = ctlName.replace(/\$/g, '\\$');
-      const [navResp] = await Promise.all([
-        page.waitForResponse(async (r) => {
-          const cd2 = r.headers()['content-disposition'] || '';
-          return r.status() === 200 && (cd2.includes('attachment') || cd2.includes('filename'));
-        }, { timeout: 30000 }),
-        page.evaluate((n) => {
-          if (typeof __doPostBack === 'function') __doPostBack(n, '');
-          else { const f = document.forms[0]; if (f) f.submit(); }
-        }, ctlName),
-      ]);
-      const cd2 = navResp.headers()['content-disposition'] || '';
-      const m2  = cd2.match(/filename[^;=\n]*=((['"]).*?\2|[^;\n]*)/);
-      filename  = m2 ? m2[1].replace(/['"]/g, '').trim() : `killdata-${today}.csv`;
-      savePath  = path.join(DOWNLOAD_DIR, filename);
-      const buf2 = await navResp.body();
-      fs.writeFileSync(savePath, buf2);
+      log('ERROR: No file captured via download event or response body');
+      await browser.close();
+      process.exit(1);
     }
 
     log(`Downloaded: ${filename}`);
