@@ -346,43 +346,66 @@ async function sendKillEmail(records, upload) {
     let fileBuffer = null;
     let fileFilename = `killdata-${today}.csv`;
 
-    // Capture ALL non-HTML responses after the click (ASP.NET may omit Content-Disposition)
+    // Log ALL responses so we can see what the click actually does
     page.on('response', async (resp) => {
       try {
-        if (resp.status() !== 200) return;
         const ct = (resp.headers()['content-type'] || '').toLowerCase();
         const cd = (resp.headers()['content-disposition'] || '').toLowerCase();
-        const url = resp.url();
-        log(`Response: ${resp.status()} ${url.slice(0,80)} | CT: ${ct} | CD: ${cd}`);
+        log(`NET ${resp.status()} ${resp.url().slice(0,100)} CT:${ct.slice(0,40)} CD:${cd.slice(0,40)}`);
+        if (resp.status() !== 200) return;
         const isFile = cd.includes('attachment') || cd.includes('filename') ||
-                       ct.includes('csv') || ct.includes('excel') ||
-                       ct.includes('octet-stream') || ct.includes('text/plain');
+                       ct.includes('csv') || ct.includes('excel') || ct.includes('octet-stream');
         if (isFile && !fileBuffer) {
           fileBuffer = await resp.body();
           const m = cd.match(/filename[^;=\n]*=((['"]).*?\2|[^;\n]*)/);
           if (m) fileFilename = m[1].replace(/['"]/g, '').trim();
-          log(`File captured from response: ${fileFilename} (${fileBuffer.length} bytes)`);
+          log(`File buffered: ${fileFilename} (${fileBuffer.length} bytes)`);
         }
-      } catch (e) {
-        log('Response capture error: ' + e.message);
-      }
+      } catch (e) { log('resp handler err: ' + e.message); }
     });
 
-    // Also watch for a popup window (some ASP.NET sites open download in new tab)
+    // Watch for popup windows
     let popup = null;
-    context.on('page', (p) => { popup = p; log('Popup page opened: ' + p.url()); });
+    context.on('page', (p) => { popup = p; log('Popup: ' + p.url()); });
 
-    // Run download event + click simultaneously
+    const ctlName = await downloadBtn.getAttribute('name');
+    log(`Submitting via form JS: ${ctlName}`);
+
+    // Submit the ASP.NET form directly — more reliable than .click() for image buttons
+    // Sets the button x/y coords and submits, exactly as a real browser click would
     let download = null;
     try {
       [download] = await Promise.all([
-        page.waitForEvent('download', { timeout: 20000 }),
-        downloadBtn.click({ noWaitAfter: true }),
+        page.waitForEvent('download', { timeout: 90000 }),
+        page.evaluate((name) => {
+          const form = document.forms[0];
+          if (!form) return;
+          // Add image button coords (required for ASP.NET image buttons)
+          ['x','y'].forEach(coord => {
+            let inp = form.elements[name + '.' + coord];
+            if (!inp) {
+              inp = document.createElement('input');
+              inp.type = 'hidden';
+              inp.name = name + '.' + coord;
+              form.appendChild(inp);
+            }
+            inp.value = '1';
+          });
+          form.submit();
+        }, ctlName),
       ]);
       log('Download event fired');
     } catch (_) {
-      log('No download event — waiting for response/popup...');
-      await page.waitForTimeout(8000);
+      log('No download event after 90s — checking buffered response/popup...');
+    }
+
+    // Save page HTML for debugging if still nothing
+    if (!download && !fileBuffer && !popup) {
+      try {
+        const html = await page.content();
+        log(`Page after click (first 500 chars): ${html.slice(0,500).replace(/\n/g,' ')}`);
+        log(`Current URL: ${page.url()}`);
+      } catch(e) {}
     }
 
     let filename, savePath;
@@ -394,16 +417,8 @@ async function sendKillEmail(records, upload) {
       filename = fileFilename;
       savePath = path.join(DOWNLOAD_DIR, filename);
       fs.writeFileSync(savePath, fileBuffer);
-    } else if (popup) {
-      // Download opened in a new page — wait for its download event
-      log('Trying download from popup: ' + popup.url());
-      await popup.waitForLoadState('load', { timeout: 20000 });
-      const popupContent = await popup.content();
-      filename = fileFilename;
-      savePath = path.join(DOWNLOAD_DIR, filename);
-      fs.writeFileSync(savePath, popupContent);
     } else {
-      log('ERROR: No file captured — check response logs above for clues');
+      log('ERROR: No file captured');
       await browser.close();
       process.exit(1);
     }
