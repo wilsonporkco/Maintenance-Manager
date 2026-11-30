@@ -342,35 +342,47 @@ async function sendKillEmail(records, upload) {
     }
 
     // 6. Click and download
-    // ASP.NET WebForms POSTback — eagerly buffer the response body as soon as it arrives
     log('Downloading file...');
     let fileBuffer = null;
-    let fileFilename = null;
+    let fileFilename = `killdata-${today}.csv`;
+
+    // Capture ALL non-HTML responses after the click (ASP.NET may omit Content-Disposition)
     page.on('response', async (resp) => {
       try {
         if (resp.status() !== 200) return;
-        const cd = (resp.headers()['content-disposition'] || '');
-        if (cd.includes('attachment') || cd.includes('filename')) {
-          fileBuffer = await resp.body();   // read immediately before resource is released
+        const ct = (resp.headers()['content-type'] || '').toLowerCase();
+        const cd = (resp.headers()['content-disposition'] || '').toLowerCase();
+        const url = resp.url();
+        log(`Response: ${resp.status()} ${url.slice(0,80)} | CT: ${ct} | CD: ${cd}`);
+        const isFile = cd.includes('attachment') || cd.includes('filename') ||
+                       ct.includes('csv') || ct.includes('excel') ||
+                       ct.includes('octet-stream') || ct.includes('text/plain');
+        if (isFile && !fileBuffer) {
+          fileBuffer = await resp.body();
           const m = cd.match(/filename[^;=\n]*=((['"]).*?\2|[^;\n]*)/);
-          fileFilename = m ? m[1].replace(/['"]/g, '').trim() : `killdata-${today}.csv`;
-          log(`Response body captured: ${fileFilename} (${fileBuffer.length} bytes)`);
+          if (m) fileFilename = m[1].replace(/['"]/g, '').trim();
+          log(`File captured from response: ${fileFilename} (${fileBuffer.length} bytes)`);
         }
       } catch (e) {
-        log('Response capture error (non-fatal): ' + e.message);
+        log('Response capture error: ' + e.message);
       }
     });
 
-    // Try download event first; if it doesn't fire within 15s, fall back to buffered response
+    // Also watch for a popup window (some ASP.NET sites open download in new tab)
+    let popup = null;
+    context.on('page', (p) => { popup = p; log('Popup page opened: ' + p.url()); });
+
+    // Run download event + click simultaneously
     let download = null;
     try {
       [download] = await Promise.all([
-        page.waitForEvent('download', { timeout: 15000 }),
+        page.waitForEvent('download', { timeout: 20000 }),
         downloadBtn.click({ noWaitAfter: true }),
       ]);
+      log('Download event fired');
     } catch (_) {
-      log('Download event not fired — using buffered response...');
-      await page.waitForTimeout(5000);  // give response handler time to complete
+      log('No download event — waiting for response/popup...');
+      await page.waitForTimeout(8000);
     }
 
     let filename, savePath;
@@ -379,11 +391,19 @@ async function sendKillEmail(records, upload) {
       savePath = path.join(DOWNLOAD_DIR, filename);
       await download.saveAs(savePath);
     } else if (fileBuffer) {
-      filename = fileFilename || `killdata-${today}.csv`;
+      filename = fileFilename;
       savePath = path.join(DOWNLOAD_DIR, filename);
       fs.writeFileSync(savePath, fileBuffer);
+    } else if (popup) {
+      // Download opened in a new page — wait for its download event
+      log('Trying download from popup: ' + popup.url());
+      await popup.waitForLoadState('load', { timeout: 20000 });
+      const popupContent = await popup.content();
+      filename = fileFilename;
+      savePath = path.join(DOWNLOAD_DIR, filename);
+      fs.writeFileSync(savePath, popupContent);
     } else {
-      log('ERROR: No file captured via download event or response body');
+      log('ERROR: No file captured — check response logs above for clues');
       await browser.close();
       process.exit(1);
     }
